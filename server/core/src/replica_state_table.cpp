@@ -176,7 +176,8 @@ namespace irods::replica_state_table
             const int _replica_index,
             const json& _file_modified_parameters,
             const bool _privileged,
-            const rodsLong_t _bytes_written) -> std::tuple<nlohmann::json, int>
+            const rodsLong_t _bytes_written,
+            const bool _acquire_lock) -> std::tuple<nlohmann::json, int>
         {
             const bool trigger_file_modified = !_file_modified_parameters.empty();
 
@@ -196,6 +197,7 @@ namespace irods::replica_state_table
                 return json{
                     {"bytes_written", std::to_string(_bytes_written)},
                     {"irods_admin", _privileged},
+                    {"acquire_lock", _acquire_lock},
                     {"logical_path", logical_path},
                     {REPLICAS_KW, target_entry.at(REPLICAS_KW)},
                     {"trigger_file_modified", trigger_file_modified}
@@ -576,12 +578,12 @@ namespace irods::replica_state_table
                 // data objects for which a new replica is being created (but not yet).
                 // Just pass some value to satisfy the implementation interface.
                 if (_ctx.file_modified_parameters.empty()) {
-                    return publish_to_catalog_impl(_comm, _ctx.key, -1, {}, _ctx.privileged, _ctx.bytes_written);
+                    return publish_to_catalog_impl(_comm, _ctx.key, -1, {}, _ctx.privileged, _ctx.bytes_written, _ctx.acquire_lock);
                 }
 
                 const auto replica_index = std::visit([&_ctx](auto&& _replica_id) { return index_of(_ctx.key, _replica_id); }, _ctx.replica_id);
 
-                return publish_to_catalog_impl(_comm, _ctx.key, replica_index, _ctx.file_modified_parameters, _ctx.privileged, _ctx.bytes_written);
+                return publish_to_catalog_impl(_comm, _ctx.key, replica_index, _ctx.file_modified_parameters, _ctx.privileged, _ctx.bytes_written, _ctx.acquire_lock);
             }
             catch (const json::exception& e) {
                 THROW(SYS_LIBRARY_ERROR, fmt::format("[{}:{}] - JSON error:[{}]", __FUNCTION__, __LINE__, e.what()));

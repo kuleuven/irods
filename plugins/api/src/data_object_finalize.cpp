@@ -220,6 +220,7 @@ namespace
         json& _replicas,
         const std::string_view _bytes_written,
         const bool _admin_operation,
+        const bool _acquire_lock,
         BytesBuf** _output) -> int
     {
         // Establish connection with the database for use with nanodbc.
@@ -290,7 +291,8 @@ namespace
             return SYS_LIBRARY_ERROR;
         }
 
-        const auto ec = chl_data_object_finalize(_comm, json{{"replicas", _replicas}}.dump().c_str());
+        const auto ec = chl_data_object_finalize(
+            _comm, json{{"replicas", _replicas}, {"acquire_lock", _acquire_lock}}.dump().c_str());
 
         if (ec < 0) {
             *_output = irods::to_bytes_buffer(make_error_object("failed to update catalog").dump());
@@ -389,7 +391,8 @@ namespace
                 const std::string bytes_written = input.contains("bytes_written") ? input.at("bytes_written").get<std::string>() : "";
 
                 // The finalize call here will set the appropriate errors in the output variable.
-                if (const auto ec = finalize(*_comm, replicas, bytes_written, admin_operation, _output); ec < 0) {
+                if (const auto ec = finalize(*_comm, replicas, bytes_written, admin_operation,
+                                             input.value("acquire_lock", false), _output); ec < 0) {
                     return ec;
                 }
             }

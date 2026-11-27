@@ -4,6 +4,7 @@
 /// \file
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 struct RsComm;

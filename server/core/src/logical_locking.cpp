@@ -1,9 +1,12 @@
 #include "irods/logical_locking.hpp"
 
+#include "irods/data_object_versioning.hpp"
 #include "irods/irods_log.hpp"
 #include "irods/replica_access_table.hpp"
 #include "irods/replica_state_table.hpp"
 #include "irods/scoped_privileged_client.hpp"
+
+#include <algorithm>
 
 namespace
 {
@@ -104,6 +107,11 @@ namespace
         auto entry = rst::at(_data_id);
 
         const auto logical_path = rst::get_logical_path(_data_id);
+        std::int64_t current_version{};
+        for (const auto& r : entry) {
+            current_version = std::max(current_version, irods::data_object_versioning::parse_version(
+                r.at("after").at("data_version").get_ref<const std::string&>()));
+        }
 
         for (auto& json_replica : entry) {
             const auto replica_number = std::stoi(json_replica.at("before").at("data_repl_num").get<std::string>());
@@ -112,7 +120,7 @@ namespace
                 continue;
             }
 
-            const auto original_status = get_original_replica_status_impl(json_replica);
+            auto original_status = get_original_replica_status_impl(json_replica);
 
             if (-1 == original_status) {
                 irods::log(LOG_ERROR, fmt::format(
@@ -124,6 +132,12 @@ namespace
                 continue;
             }
 
+            if (GOOD_REPLICA == original_status &&
+                irods::data_object_versioning::parse_version(
+                    json_replica.at("after").at("data_version").get_ref<const std::string&>()) < current_version)
+            {
+                original_status = STALE_REPLICA;
+            }
             rst::update(_data_id, replica_number, json{{"data_is_dirty", std::to_string(original_status)}});
         }
     } // restore_replica_statuses
@@ -379,7 +393,9 @@ namespace irods::logical_locking
             return ec;
         }
 
-        if (const auto [ret, ec] = rst::publish::to_catalog(_comm, _ctx); ec < 0) {
+        auto ctx = _ctx;
+        ctx.acquire_lock = true;
+        if (const auto [ret, ec] = rst::publish::to_catalog(_comm, ctx); ec < 0) {
             return ec;
         }
 

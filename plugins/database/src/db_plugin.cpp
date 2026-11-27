@@ -15718,7 +15718,11 @@ auto db_data_object_finalize_op(irods::plugin_context& _ctx, const char* _json_i
             }
             sql.pop_back();
 
-            sql += " where data_id = ? and resc_id = ?";
+            sql += " where data_id = ? and data_repl_num = ?";
+            const auto acquire_lock = input.value("acquire_lock", false);
+            if (acquire_lock) {
+                sql += " and data_is_dirty = ? and data_version = ?";
+            }
 
             irods::log(LOG_DEBUG8, fmt::format("statement:[{}]", sql));
             irods::log(LOG_DEBUG9, fmt::format("before:[{}]", before.dump()));
@@ -15762,19 +15766,24 @@ auto db_data_object_finalize_op(irods::plugin_context& _ctx, const char* _json_i
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
             cllBindVars[cllBindVarCount++] = get_json_string_value(before, "data_id");
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
-            cllBindVars[cllBindVarCount++] = get_json_string_value(before, "resc_id");
+            cllBindVars[cllBindVarCount++] = get_json_string_value(before, "data_repl_num");
+            if (acquire_lock) {
+                cllBindVars[cllBindVarCount++] = get_json_string_value(before, "data_is_dirty");
+                cllBindVars[cllBindVarCount++] = get_json_string_value(before, "data_version");
+            }
 
             // Execute update for this replica. If the update fails, we need to stop immediately because the data object
             // will not reflect what the caller wanted. In that case, rollback and return an error.
             if (const auto ec = cmlExecuteNoAnswerSql(sql.c_str(), &icss);
-                0 != ec && CAT_SUCCESS_BUT_WITH_NO_INFO != ec) {
+                0 != ec && (acquire_lock || CAT_SUCCESS_BUT_WITH_NO_INFO != ec)) {
                 _rollback("data_object_finalize");
 
                 std::string msg = fmt::format("cmlExecuteNoAnswerSql failed [ec=[{}]]", ec);
 
                 log_db::info("[{}:{}] - [{}]", __func__, __LINE__, msg);
 
-                return ERROR(ec, std::move(msg));
+                return ERROR(acquire_lock && CAT_SUCCESS_BUT_WITH_NO_INFO == ec ? LOCKED_DATA_OBJECT_ACCESS : ec,
+                             std::move(msg));
             }
         }
 

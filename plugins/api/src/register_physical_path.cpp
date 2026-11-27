@@ -280,9 +280,6 @@ namespace
             reg_replica_cond_input[irods::logical_locking::keywords::bypass] = "";
         }
 
-        if (phy_path_reg_cond_input.contains(VERSION_SNAPSHOT_KW)) {
-            reg_replica_cond_input[VERSION_SNAPSHOT_KW] = "";
-        }
 
         // Registers the replica; bails on failure
         if (const int ec = rsRegReplica(_comm, &reg_replica_input); ec < 0) {

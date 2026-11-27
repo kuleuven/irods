@@ -40,6 +40,9 @@
 #include "irods/rsDataObjUnlink.hpp"
 #include "irods/rsFileCreate.hpp"
 #include "irods/rsFileOpen.hpp"
+#include "irods/rsFileClose.hpp"
+#include "irods/rsFileRead.hpp"
+#include "irods/rsFileWrite.hpp"
 #include "irods/rsGetRescQuota.hpp"
 #include "irods/rs_get_logical_quota.hpp"
 #include "irods/rsGlobalExtern.hpp"
@@ -62,6 +65,7 @@
 #include "irods/irods_log.hpp"
 #include "irods/irods_resource_backport.hpp"
 #include "irods/irods_resource_redirect.hpp"
+#include "irods/irods_random.hpp"
 #include "irods/irods_server_api_call.hpp"
 #include "irods/irods_server_properties.hpp"
 #include "irods/irods_stacktrace.hpp"
@@ -86,7 +90,10 @@
 #include <fmt/format.h>
 
 #include <chrono>
+#include <optional>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 #include <sys/types.h>
 #include <unistd.h>
@@ -194,7 +201,7 @@ namespace
                 enable_creation_of_additional_replicas(_comm);
             }
 
-            const auto creating_new_replica = brand_new_data_object || cond_input.contains(VERSION_SNAPSHOT_KW) ||
+            const auto creating_new_replica = brand_new_data_object ||
                                               !id::find_replica(*_existing_replica_list, hierarchy);
 
             // This is the case where a create was requested but the replica already exists
@@ -318,10 +325,8 @@ namespace
                         "[error_code=[{}], path=[{}], hierarchy=[{}]",
                         __FUNCTION__, __LINE__, lock_ec, _inp.objPath, hierarchy));
 
-                    if (const int unlock_ec = ill::unlock_and_publish(_comm, {obj.data_id(), admin_op}, ill::restore_status); unlock_ec < 0) {
-                        irods::log(LOG_ERROR, fmt::format("[{}:{}] - failed to unlock data object [error_code={}]", __FUNCTION__, __LINE__, unlock_ec));
-                    }
-
+                    // A failed acquisition does not own the lock and must not unlock another writer.
+                    rst::erase(obj.data_id());
                     freeL1desc(l1_index);
 
                     return lock_ec;
@@ -642,7 +647,7 @@ namespace
         return l3descInx;
     } // l3Open
 
-    auto open_replica(RsComm& _comm, DataObjInp& _inp, replica_proxy& _replica) -> int
+    auto open_replica(RsComm& _comm, DataObjInp& _inp, replica_proxy& _replica, bool* _truncated = nullptr) -> int
     {
         copyKeyVal(&_inp.condInput, _replica.cond_input().get());
         const auto hierarchy = _replica.cond_input().at(RESC_HIER_STR_KW).value();
@@ -671,6 +676,19 @@ namespace
             return SYS_FILE_DESC_OUT_OF_RANGE;
         }
 
+        auto complete = false;
+        auto& l1desc = L1desc[l1_index];
+        const auto clean_up = irods::at_scope_exit{[&] {
+            if (!complete) {
+                if (l1desc.l3descInx >= minimum_valid_file_descriptor) {
+                    if (const auto ec = l3Close(&_comm, l1_index); ec < 0) {
+                        log_api::error("Cannot close failed physical open [path={}, ec={}]", _inp.objPath, ec);
+                    }
+                }
+                freeL1desc(l1_index);
+            }
+        }};
+
         const auto open_for_write = getWriteFlag(_inp.openFlags);
         if (open_for_write) {
             // TODO: is this necessary
@@ -680,6 +698,7 @@ namespace
         L1desc[l1_index].openType = open_for_write ? OPEN_FOR_WRITE_TYPE : OPEN_FOR_READ_TYPE;
 
         if (_replica.cond_input().contains(NO_OPEN_FLAG_KW)) {
+            complete = true;
             return l1_index;
         }
 
@@ -690,18 +709,19 @@ namespace
                 "[error_code=[{}], path=[{}], hierarchy=[{}]]",
                 __FUNCTION__, __LINE__, l3_index, _inp.objPath, _replica.hierarchy()));
 
-            freeL1desc(l1_index);
-
             return l3_index;
         }
 
-        auto& l1desc = L1desc[l1_index];
         l1desc.l3descInx = l3_index;
+        if (_truncated && open_for_write && (_inp.openFlags & O_TRUNC)) {
+            *_truncated = true;
+        }
 
         // Return before truncating the file in the catalog - the catalog may not even have a entry for
         // the special collection items, so these are not being considered for updating at this point,
         // especially because special collections are not supported by RST.
         if (_replica.special_collection_info() || leaf_resource_is_bundleresc(_replica.hierarchy())) {
+            complete = true;
             return l1_index;
         }
 
@@ -749,6 +769,7 @@ namespace
             }
         }
 
+        complete = true;
         return l1_index;
     } // open_replica
 
@@ -993,81 +1014,220 @@ namespace
         }
     } // try_enqueue_update_of_replica_access_time
 
-    // Preserves the content of the current version as a stale replica which keeps the current version number, then
-    // moves the target replica to the next version. The target replica keeps its replica number and is written in
-    // place, so everything which follows is unaware of the versioning.
-    auto create_version_snapshot(RsComm& _comm, const DataObjInp& _inp, const DataObjInfo& _info_head, const int _target_replica_number, const std::string& _hierarchy, const std::string& _version) -> int
+    auto close_snapshot_file(RsComm& _comm, int& _fd) -> int
     {
-        const auto new_version = irods::data_object_versioning::next_version(&_info_head);
+        if (_fd < minimum_valid_file_descriptor) {
+            return 0;
+        }
+        fileCloseInp_t input{};
+        input.fileInx = std::exchange(_fd, -1);
+        return rsFileClose(&_comm, &input);
+    }
 
-        DataObjInp repl_inp{};
-        rstrcpy(repl_inp.objPath, _inp.objPath, MAX_NAME_LEN);
-        const auto clear_repl_cond_input = irods::at_scope_exit{[&repl_inp] { clearKeyVal(&repl_inp.condInput); }};
-        auto repl_cond_input = irods::experimental::make_key_value_proxy(repl_inp.condInput);
-        repl_cond_input[RESC_HIER_STR_KW] = _hierarchy;
-        repl_cond_input[DEST_RESC_HIER_STR_KW] = _hierarchy;
-        repl_cond_input[REPL_NUM_KW] = std::to_string(_target_replica_number);
-        repl_cond_input[VERSION_SNAPSHOT_KW] = "";
-        if (getValByKey(&_inp.condInput, ADMIN_KW)) {
-            repl_cond_input[ADMIN_KW] = "";
+    auto open_snapshot_file(RsComm& _comm, const DataObjInfo& _replica, int _flags) -> int
+    {
+        fileOpenInp_t input{};
+        rstrcpy(input.resc_name_, _replica.rescName, MAX_NAME_LEN);
+        rstrcpy(input.resc_hier_, _replica.rescHier, MAX_NAME_LEN);
+        rstrcpy(input.objPath, _replica.objPath, MAX_NAME_LEN);
+        rstrcpy(input.fileName, _replica.filePath, MAX_NAME_LEN);
+        input.flags = _flags;
+        std::string location;
+        if (const auto err = irods::get_loc_for_hier_string(_replica.rescHier, location); !err.ok()) {
+            THROW(err.code(), err.result());
+        }
+        rstrcpy(input.addr.hostAddr, location.c_str(), NAME_LEN);
+        const auto fd = rsFileOpen(&_comm, &input);
+        if (fd < minimum_valid_file_descriptor) {
+            THROW(fd < 0 ? fd : SYS_FILE_DESC_OUT_OF_RANGE, "Cannot open replica for version snapshot");
+        }
+        return fd;
+    }
+
+    // These are physical file operations: the caller already owns the logical object's write lock.
+    void copy_snapshot_data(RsComm& _comm, const DataObjInfo& _source, int _destination)
+    {
+        auto source = open_snapshot_file(_comm, _source, O_RDONLY);
+        const auto close_source = irods::at_scope_exit{[&] {
+            if (const auto ec = close_snapshot_file(_comm, source); ec < 0) {
+                log_api::error("Cannot close snapshot source [path={}, ec={}]", _source.objPath, ec);
+            }
+        }};
+        std::vector<char> buffer(1024 * 1024);
+        rodsLong_t copied = 0;
+        for (;;) {
+            fileReadInp_t read_input{};
+            read_input.fileInx = source;
+            read_input.len = static_cast<int>(buffer.size());
+            bytesBuf_t bytes{};
+            bytes.buf = buffer.data();
+            bytes.len = read_input.len;
+            const auto count = rsFileRead(&_comm, &read_input, &bytes);
+            if (count < 0) {
+                THROW(count, "Cannot read version snapshot");
+            }
+            if (count == 0) {
+                break;
+            }
+            for (int offset = 0; offset < count;) {
+                fileWriteInp_t write_input{};
+                write_input.fileInx = _destination;
+                write_input.len = count - offset;
+                bytes.buf = buffer.data() + offset;
+                bytes.len = write_input.len;
+                const auto written = rsFileWrite(&_comm, &write_input, &bytes);
+                if (written <= 0) {
+                    THROW(written < 0 ? written : SYS_COPY_LEN_ERR, "Cannot write version snapshot");
+                }
+                offset += written;
+            }
+            copied += count;
+        }
+        if (copied != _source.dataSize) {
+            THROW(SYS_COPY_LEN_ERR, "Version snapshot size does not match the source");
+        }
+        if (const auto ec = close_snapshot_file(_comm, source); ec < 0) {
+            THROW(ec, "Cannot close version snapshot source");
+        }
+    }
+
+    template <typename F>
+    auto with_snapshot_catalog_access(RsComm& _comm, F&& _operation) -> int
+    {
+        // Like create_new_replica, only this server-owned operation may bypass the lock it already owns.
+        const auto had_agent_property = irods::server_property_exists(irods::AGENT_CONN_KW);
+        const auto restore_property = irods::at_scope_exit{[&] {
+            if (!had_agent_property) {
+                irods::delete_server_property(irods::AGENT_CONN_KW);
+            }
+        }};
+        if (!had_agent_property) {
+            irods::set_server_property<std::string>(irods::AGENT_CONN_KW, ill::keywords::bypass);
+        }
+        irods::experimental::scoped_privileged_client privileged{_comm};
+        return _operation();
+    }
+
+    class version_snapshot
+    {
+    public:
+        version_snapshot(RsComm& _comm, replica_proxy _target)
+            : comm_{_comm}, target_{_target}, original_{*_target.get()}, snapshot_{original_}
+        {
+            original_.next = snapshot_.next = nullptr;
+            original_.condInput = {};
+            snapshot_.condInput = {};
         }
 
-        transferStat_t* stat{};
-        const auto ec = rsDataObjRepl(&_comm, &repl_inp, &stat);
-        std::free(stat);
-        if (ec < 0) {
-            return ec;
-        }
+        void create(const std::string& _next_version, bool _admin)
+        {
+            DataObjInp input{};
+            rstrcpy(input.objPath, original_.objPath, MAX_NAME_LEN);
+            input.createMode = std::atoi(original_.dataMode);
+            auto snapshot = ir::make_replica_proxy(snapshot_);
+            const auto path = fmt::format("{}.version-{}", original_.filePath,
+                                          irods::generate_random_alphanumeric_string(32));
+            if (path.size() >= sizeof(snapshot_.filePath)) {
+                THROW(USER_STRLEN_TOOLONG, "Snapshot physical path is too long");
+            }
+            snapshot.physical_path(path);
 
-        // The snapshot shares hierarchy and version with the target but has a different replica number.
-        auto [object, object_lm] = id::make_data_object_proxy(_comm, _info_head.dataId);
-        DataObjInfo snapshot{};
-        DataObjInfo target{};
-        auto found_snapshot = false;
-        auto found_target = false;
-        for (const auto& r : object.replicas()) {
-            if (r.hierarchy() != _hierarchy || r.version() != _version) {
-                continue;
+            auto destination = irods::create_physical_file_for_replica(comm_, input, snapshot_);
+            if (destination < minimum_valid_file_descriptor) {
+                THROW(destination < 0 ? destination : SYS_FILE_DESC_OUT_OF_RANGE, "Cannot create version snapshot");
+            }
+            file_created_ = true;
+            snapshot.physical_path(FileDesc[destination].fileName);
+            const auto close_destination = irods::at_scope_exit{[&] {
+                if (const auto ec = close_snapshot_file(comm_, destination); ec < 0) {
+                    log_api::error("Cannot close snapshot destination [path={}, ec={}]", snapshot_.filePath, ec);
+                }
+            }};
+            copy_snapshot_data(comm_, original_, destination);
+            if (const auto ec = close_snapshot_file(comm_, destination); ec < 0) {
+                THROW(ec, "Cannot close version snapshot destination");
             }
 
-            if (r.replica_number() == _target_replica_number) {
-                target = *r.get();
-                found_target = true;
+            regReplica_t registration{};
+            registration.srcDataObjInfo = &original_;
+            registration.destDataObjInfo = &snapshot_;
+            const auto clear_input = irods::at_scope_exit{[&] { clearKeyVal(&registration.condInput); }};
+            auto keywords = irods::experimental::make_key_value_proxy(registration.condInput);
+            keywords[VERSION_SNAPSHOT_KW] = "";
+            keywords[REGISTER_AS_INTERMEDIATE_KW] = "";
+            keywords[ill::keywords::bypass] = "";
+            keywords[ADMIN_KW] = "";
+            const auto ec = with_snapshot_catalog_access(comm_, [&] { return rsRegReplica(&comm_, &registration); });
+            if (ec < 0) {
+                THROW(ec, "Cannot register version snapshot");
             }
-            else {
-                snapshot = *r.get();
-                found_snapshot = true;
+            registered_ = true;
+            snapshot.replica_number(ec);
+            snapshot.replica_status(WRITE_LOCKED);
+            snapshot.status(nlohmann::json{{"original_status", std::to_string(STALE_REPLICA)}}.dump());
+            if (const auto insert_ec = rst::insert(snapshot); insert_ec < 0) {
+                THROW(insert_ec, "Cannot track version snapshot");
+            }
+            target_.version(_next_version);
+            rst::update(target_.data_id(), target_.replica_number(), {{"data_version", _next_version}});
+            if (const auto [result, publish_ec] = rst::publish::to_catalog(comm_, {target_, _admin, 0}); publish_ec < 0) {
+                THROW(publish_ec, "Cannot publish version snapshot");
             }
         }
 
-        if (!found_snapshot || !found_target) {
-            return SYS_REPLICA_DOES_NOT_EXIST;
+        void rollback(bool _restore_content)
+        {
+            if (_restore_content && registered_) {
+                auto destination = open_snapshot_file(comm_, original_, O_WRONLY | O_TRUNC);
+                const auto close_destination = irods::at_scope_exit{[&] {
+                    if (const auto ec = close_snapshot_file(comm_, destination); ec < 0) {
+                        log_api::error("Cannot close restored replica [path={}, ec={}]", original_.objPath, ec);
+                    }
+                }};
+                copy_snapshot_data(comm_, snapshot_, destination);
+                if (const auto ec = close_snapshot_file(comm_, destination); ec < 0) {
+                    THROW(ec, "Cannot close restored replica");
+                }
+            }
+
+            target_.version(original_.version);
+            rst::update(target_.data_id(), target_.replica_number(),
+                        {{"data_version", original_.version}, {"data_size", std::to_string(original_.dataSize)},
+                         {"data_checksum", original_.chksum}, {"modify_ts", original_.dataModify}});
+            if (registered_) {
+                KeyValPair keywords{};
+                const auto clear_keywords = irods::at_scope_exit{[&] { clearKeyVal(&keywords); }};
+                auto input = irods::experimental::make_key_value_proxy(keywords);
+                input[ill::keywords::bypass] = "";
+                input[ADMIN_KW] = "";
+                unregDataObj_t unregistration{};
+                unregistration.dataObjInfo = &snapshot_;
+                unregistration.condInput = &keywords;
+                const auto ec = with_snapshot_catalog_access(comm_, [&] { return rsUnregDataObj(&comm_, &unregistration); });
+                if (ec < 0) {
+                    THROW(ec, "Cannot unregister failed version snapshot");
+                }
+                registered_ = false;
+                if (rst::contains(target_.data_id(), snapshot_.replNum)) {
+                    rst::erase(target_.data_id(), snapshot_.replNum);
+                }
+            }
+            if (file_created_) {
+                if (const auto ec = l3Unlink(&comm_, &snapshot_); ec < 0) {
+                    THROW(ec, "Cannot remove failed version snapshot");
+                }
+                file_created_ = false;
+            }
         }
 
-        snapshot.next = nullptr;
-        target.next = nullptr;
-
-        const auto modify = [&_comm](DataObjInfo& _info, const char* _keyword, const std::string& _value) {
-            KeyValPair reg_param{};
-            const auto clear_reg_param = irods::at_scope_exit{[&reg_param] { clearKeyVal(&reg_param); }};
-            auto reg_param_proxy = irods::experimental::make_key_value_proxy(reg_param);
-            reg_param_proxy[_keyword] = _value;
-            reg_param_proxy[ADMIN_KW] = "";
-
-            ModDataObjMeta_t mod_inp{};
-            mod_inp.dataObjInfo = &_info;
-            mod_inp.regParam = &reg_param;
-
-            irods::experimental::scoped_privileged_client spc{_comm};
-            return rsModDataObjMeta(&_comm, &mod_inp);
-        };
-
-        if (const auto mod_ec = modify(snapshot, REPL_STATUS_KW, std::to_string(STALE_REPLICA)); mod_ec < 0) {
-            return mod_ec;
-        }
-
-        return modify(target, VERSION_KW, new_version);
-    } // create_version_snapshot
+    private:
+        RsComm& comm_;
+        replica_proxy target_;
+        DataObjInfo original_;
+        DataObjInfo snapshot_;
+        bool file_created_ = false;
+        bool registered_ = false;
+    };
 
     int rsDataObjOpen_impl(rsComm_t *rsComm, dataObjInp_t *dataObjInp)
     {
@@ -1246,38 +1406,24 @@ namespace
             return HISTORICAL_VERSION_READ_ONLY;
         }
 
-        // With versioning enabled, the first open for write of a good replica creates a new version and
-        // redirects the open to the replica of that version. Opens which find the replica already in the
-        // intermediate state (e.g. parallel transfers sharing a replica access token) are not affected.
-        if (open_for_write && !internal_write && GOOD_REPLICA == replica.replica_status() &&
-            nullptr == getValByKey(&dataObjInp->condInput, VERSION_SNAPSHOT_KW) &&
-            nullptr == getValByKey(&dataObjInp->condInput, VERSION_SNAPSHOT_DONE_KW) &&
-            irods::data_object_versioning::is_enabled(*rsComm))
-        {
-            const auto snapshot_ec = create_version_snapshot(
-                *rsComm, *dataObjInp, *info_head, replica.replica_number(), std::string{replica.hierarchy()}, std::string{replica.version()});
-            if (snapshot_ec < 0) {
-                log_api::error("{}: failed to create version snapshot [ec={}, path={}]", __func__, snapshot_ec, dataObjInp->objPath);
-                return snapshot_ec;
-            }
-
-            // Start over with the catalog state which includes the snapshot.
-            addKeyVal(&dataObjInp->condInput, VERSION_SNAPSHOT_DONE_KW, "");
-            return rsDataObjOpen_impl(rsComm, dataObjInp);
-        }
+        const auto snapshot_version =
+            open_for_write && !internal_write && GOOD_REPLICA == replica.replica_status() &&
+            irods::data_object_versioning::is_enabled(*rsComm)
+                ? std::make_optional(irods::data_object_versioning::next_version(info_head)) : std::nullopt;
 
         // If the selected replica is part of a locked data object or is in the intermediate state
         // (and no valid replica access token can be found), the open should be denied.
         const auto cond_input = irods::experimental::make_key_value_proxy(dataObjInp->condInput);
         const auto replica_token = cond_input.contains(REPLICA_TOKEN_KW) ? cond_input.at(REPLICA_TOKEN_KW).value().data() : "";
         const auto lock_type = open_for_write ? ill::lock_type::write : ill::lock_type::read;
-        if (const auto ret = ill::try_lock(*info_head, lock_type, hierarchy, replica_token); ret < 0) {
+        if (const auto ret = ill::try_lock(*info_head, lock_type, replica.replica_number(), replica_token); ret < 0) {
             return ret;
         }
 
         const auto admin_op = irods::experimental::make_key_value_proxy(dataObjInp->condInput).contains(ADMIN_KW);
 
-        auto locked = false;
+        auto owns_lock = false;
+        const auto had_rst_entry = rst::contains(replica.data_id());
 
         if (open_for_write) {
             // Insert the data object information into the replica state table before the replica status is
@@ -1312,46 +1458,55 @@ namespace
 
                     return lock_ec;
                 }
+                owns_lock = true;
             }
-
-            locked = true;
         }
 
-        // The static pre-PEP for open is executed here. On failure, the data object is unlocked.
-        if (const auto ec = apply_static_pep_data_obj_open_pre(*rsComm, *dataObjInp, &info_head); ec < 0) {
-            const auto erase_rst_entry = irods::at_scope_exit{[&] {
-                if (rst::contains(replica.data_id())) {
-                    rst::erase(replica.data_id());
-                }
-            }};
-
-            if (locked) {
-                if (const int unlock_ec = ill::unlock_and_publish(*rsComm, {replica, admin_op, 0}, ill::restore_status); unlock_ec < 0) {
-                    irods::log(LOG_ERROR, fmt::format(
-                        "[{}:{}] - failed to unlock data object [ec=[{}], path=[{}]]",
-                        __FUNCTION__, __LINE__, unlock_ec, replica.logical_path()));
+        std::optional<version_snapshot> snapshot;
+        auto opened = false;
+        auto restore_content = false;
+        int l1descInx = -1;
+        const auto clean_up_failed_open = irods::at_scope_exit{[&] {
+            if (opened) {
+                return;
+            }
+            if (l1descInx >= minimum_valid_file_descriptor) {
+                if (const auto ec = irods::close_replica_without_catalog_update(*rsComm, l1descInx, true); ec < 0) {
+                    log_api::error("Cannot close failed open [path={}, ec={}]", dataObjInp->objPath, ec);
                 }
             }
+            auto target_status = ill::restore_status;
+            if (snapshot) {
+                try {
+                    snapshot->rollback(restore_content);
+                }
+                catch (const std::exception& e) {
+                    log_api::error("Cannot roll back version snapshot [path={}, error={}]", dataObjInp->objPath, e.what());
+                    target_status = STALE_REPLICA;
+                }
+            }
+            if (owns_lock) {
+                if (const auto ec = ill::unlock_and_publish(*rsComm, {replica, admin_op, 0}, target_status); ec < 0) {
+                    log_api::error("Cannot unlock failed open [path={}, ec={}]", dataObjInp->objPath, ec);
+                }
+            }
+            if ((owns_lock || !had_rst_entry) && rst::contains(replica.data_id())) {
+                rst::erase(replica.data_id());
+            }
+        }};
 
+        // Policy runs under the write lock, before snapshot creation or physical truncation.
+        if (const auto ec = apply_static_pep_data_obj_open_pre(*rsComm, *dataObjInp, &info_head); ec < 0) {
             return ec;
         }
 
-        const int l1descInx = open_replica(*rsComm, *dataObjInp, replica);
+        if (snapshot_version) {
+            snapshot.emplace(*rsComm, replica);
+            snapshot->create(*snapshot_version, admin_op);
+        }
+
+        l1descInx = open_replica(*rsComm, *dataObjInp, replica, &restore_content);
         if (l1descInx < 0) {
-            const auto erase_rst_entry = irods::at_scope_exit{[&] {
-                if (rst::contains(replica.data_id())) {
-                    rst::erase(replica.data_id());
-                }
-            }};
-
-            if (locked) {
-                if (const int unlock_ec = ill::unlock_and_publish(*rsComm, {replica, admin_op, 0}, ill::restore_status); unlock_ec < 0) {
-                    irods::log(LOG_ERROR, fmt::format(
-                        "[{}:{}] - failed to unlock data object [ec=[{}], path=[{}]]",
-                        __FUNCTION__, __LINE__, unlock_ec, replica.logical_path()));
-                }
-            }
-
             return l1descInx;
         }
 
@@ -1383,24 +1538,11 @@ namespace
                 const auto uo = rat::contains(replica.data_id(), replica.replica_number()) ? update_operation::update
                                                                                            : update_operation::create;
                 if (const auto ec = update_replica_access_table(uo, l1descInx, replica, replica_token); ec < 0) {
-                    const auto erase_rst_entry = irods::at_scope_exit{[&] {
-                        if (rst::contains(replica.data_id())) {
-                            rst::erase(replica.data_id());
-                        }
-                    }};
-
                     irods::log(LOG_ERROR, fmt::format(
                         "[{}:{}] - [error occurred while updating replica access table] "
                         "[error_code=[{}], path=[{}], hierarchy=[{}]",
                         __FUNCTION__, __LINE__,
                         ec, dataObjInp->objPath, hierarchy));
-
-                    if (const int ec = irods::close_replica_and_unlock_data_object(*rsComm, l1descInx, ill::restore_status); ec < 0) {
-                        irods::log(LOG_ERROR, fmt::format(
-                            "[{}:{}] - Failed to unlock data object "
-                            "[error_code=[{}], path=[{}], hierarchy=[{}]",
-                            __FUNCTION__, __LINE__, ec, dataObjInp->objPath, hierarchy));
-                    }
 
                     return ec;
                 }
@@ -1411,13 +1553,6 @@ namespace
                     __FUNCTION__, __LINE__, e.client_display_what(),
                     e.code(), dataObjInp->objPath, hierarchy));
 
-                if (const int ec = irods::close_replica_and_unlock_data_object(*rsComm, l1descInx, ill::restore_status); ec < 0) {
-                    irods::log(LOG_ERROR, fmt::format(
-                        "[{}:{}] - Failed to unlock data object "
-                        "[error_code=[{}], path=[{}], hierarchy=[{}]",
-                        __FUNCTION__, __LINE__, ec, dataObjInp->objPath, hierarchy));
-                }
-
                 return e.code();
             }
             catch (const std::exception& e) {
@@ -1425,26 +1560,12 @@ namespace
                     "[{}:{}] - [{}] [path=[{}], hierarchy=[{}]",
                     __FUNCTION__, __LINE__, e.what(), dataObjInp->objPath, hierarchy));
 
-                if (const int ec = irods::close_replica_and_unlock_data_object(*rsComm, l1descInx, ill::restore_status); ec < 0) {
-                    irods::log(LOG_ERROR, fmt::format(
-                        "[{}:{}] - Failed to unlock data object "
-                        "[error_code=[{}], path=[{}], hierarchy=[{}]",
-                        __FUNCTION__, __LINE__, ec, dataObjInp->objPath, hierarchy));
-                }
-
                 return SYS_INTERNAL_ERR;
             }
             catch (...) {
                 irods::log(LOG_ERROR, fmt::format(
                     "[{}:{}] - unknown error has occurred. [path=[{}], hierarchy=[{}]",
                     __FUNCTION__, __LINE__, dataObjInp->objPath, hierarchy));
-
-                if (const int ec = irods::close_replica_and_unlock_data_object(*rsComm, l1descInx, ill::restore_status); ec < 0) {
-                    irods::log(LOG_ERROR, fmt::format(
-                        "[{}:{}] - Failed to unlock data object "
-                        "[error_code=[{}], path=[{}], hierarchy=[{}]",
-                        __FUNCTION__, __LINE__, ec, dataObjInp->objPath, hierarchy));
-                }
 
                 return SYS_UNKNOWN_ERROR;
             }
@@ -1475,6 +1596,7 @@ namespace
             try_enqueue_update_of_replica_access_time(replica, now);
         }
 
+        opened = true;
         return l1descInx;
     } // rsDataObjOpen_impl
 } // anonymous namespace

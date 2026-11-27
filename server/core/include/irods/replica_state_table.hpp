@@ -569,6 +569,9 @@ namespace irods::replica_state_table
             /// \since 4.2.9
             rodsLong_t bytes_written = 0;
 
+            // Compare the catalog state before acquiring a logical lock.
+            bool acquire_lock = false;
+
             // Constructors
 
             /// \brief Explicit constructor for all members

@@ -235,11 +235,8 @@
 #define SYNC_OBJ_KW                                 "sync_object"
 #define IN_REPL_KW                                  "in_repl"
 
-// Internal: forces creation of a new replica on a hierarchy which already holds a replica of the same version.
+// Internal: permits same-version snapshot registration while the server owns the logical lock.
 #define VERSION_SNAPSHOT_KW                         "version_snapshot"
-
-// Internal: marks an open-for-write which has already preserved the previous version of the data object.
-#define VERSION_SNAPSHOT_DONE_KW                    "version_snapshot_done"
 
 // =-=-=-=-=-=-=-
 // irods tcp keyword definitions

@@ -141,7 +141,9 @@ namespace
         // are not registering multiple replicas on a single resource, which is not supported.
         const auto source = id::make_data_object_proxy(*_inp.srcDataObjInfo);
         const auto dest = ir::make_replica_proxy(*_inp.destDataObjInfo);
-        if (!cond_input.contains(VERSION_SNAPSHOT_KW) && source.find_replica(dest.hierarchy(), dest.version())) {
+        const auto snapshot_registration = cond_input.contains(VERSION_SNAPSHOT_KW) &&
+            cond_input.contains(ill::keywords::bypass) && irods::server_property_exists(irods::AGENT_CONN_KW);
+        if (!snapshot_registration && source.find_replica(dest.hierarchy(), dest.version())) {
             return SYS_COPY_ALREADY_IN_RESC;
         }
 
