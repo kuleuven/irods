@@ -834,9 +834,14 @@ namespace
                                   destination_hierarchy));
             }
 
-            const auto& destination_replica = get_replica_with_hierarchy(
-                _comm, destination_obj, destination_cond_input.at(DEST_RESC_HIER_STR_KW).value(),
-                irods::replication::log_errors::no);
+            // A replica on the destination which belongs to a different version of the data object is not the
+            // replica being replicated and must not be overwritten. In that case, a new replica is created.
+            auto maybe_destination_replica = destination_obj->get_replica(
+                destination_cond_input.at(DEST_RESC_HIER_STR_KW).value(), source_replica.version());
+            if (!maybe_destination_replica || cond_input.contains(VERSION_SNAPSHOT_KW)) {
+                THROW(SYS_REPLICA_DOES_NOT_EXIST, "no replica of the source version exists on the destination");
+            }
+            const auto& destination_replica = maybe_destination_replica->get();
 
             const auto log_errors = cond_input.contains(RECURSIVE_OPR__KW);
 

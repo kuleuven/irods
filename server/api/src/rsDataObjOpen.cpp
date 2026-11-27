@@ -66,6 +66,7 @@
 #include "irods/irods_server_properties.hpp"
 #include "irods/irods_stacktrace.hpp"
 #include "irods/key_value_proxy.hpp"
+#include "irods/data_object_versioning.hpp"
 #include "irods/logical_quota_utilities.hpp"
 #include "irods/replica_access_table.hpp"
 #include "irods/replica_state_table.hpp"
@@ -193,8 +194,8 @@ namespace
                 enable_creation_of_additional_replicas(_comm);
             }
 
-            const auto creating_new_replica =
-                brand_new_data_object || !id::find_replica(*_existing_replica_list, hierarchy);
+            const auto creating_new_replica = brand_new_data_object || cond_input.contains(VERSION_SNAPSHOT_KW) ||
+                                              !id::find_replica(*_existing_replica_list, hierarchy);
 
             // This is the case where a create was requested but the replica already exists
             // and the operation is supposed to turn into an overwrite of the existing data object.
@@ -992,6 +993,82 @@ namespace
         }
     } // try_enqueue_update_of_replica_access_time
 
+    // Preserves the content of the current version as a stale replica which keeps the current version number, then
+    // moves the target replica to the next version. The target replica keeps its replica number and is written in
+    // place, so everything which follows is unaware of the versioning.
+    auto create_version_snapshot(RsComm& _comm, const DataObjInp& _inp, const DataObjInfo& _info_head, const int _target_replica_number, const std::string& _hierarchy, const std::string& _version) -> int
+    {
+        const auto new_version = irods::data_object_versioning::next_version(&_info_head);
+
+        DataObjInp repl_inp{};
+        rstrcpy(repl_inp.objPath, _inp.objPath, MAX_NAME_LEN);
+        const auto clear_repl_cond_input = irods::at_scope_exit{[&repl_inp] { clearKeyVal(&repl_inp.condInput); }};
+        auto repl_cond_input = irods::experimental::make_key_value_proxy(repl_inp.condInput);
+        repl_cond_input[RESC_HIER_STR_KW] = _hierarchy;
+        repl_cond_input[DEST_RESC_HIER_STR_KW] = _hierarchy;
+        repl_cond_input[REPL_NUM_KW] = std::to_string(_target_replica_number);
+        repl_cond_input[VERSION_SNAPSHOT_KW] = "";
+        if (getValByKey(&_inp.condInput, ADMIN_KW)) {
+            repl_cond_input[ADMIN_KW] = "";
+        }
+
+        transferStat_t* stat{};
+        const auto ec = rsDataObjRepl(&_comm, &repl_inp, &stat);
+        std::free(stat);
+        if (ec < 0) {
+            return ec;
+        }
+
+        // The snapshot shares hierarchy and version with the target but has a different replica number.
+        auto [object, object_lm] = id::make_data_object_proxy(_comm, _info_head.dataId);
+        DataObjInfo snapshot{};
+        DataObjInfo target{};
+        auto found_snapshot = false;
+        auto found_target = false;
+        for (const auto& r : object.replicas()) {
+            if (r.hierarchy() != _hierarchy || r.version() != _version) {
+                continue;
+            }
+
+            if (r.replica_number() == _target_replica_number) {
+                target = *r.get();
+                found_target = true;
+            }
+            else {
+                snapshot = *r.get();
+                found_snapshot = true;
+            }
+        }
+
+        if (!found_snapshot || !found_target) {
+            return SYS_REPLICA_DOES_NOT_EXIST;
+        }
+
+        snapshot.next = nullptr;
+        target.next = nullptr;
+
+        const auto modify = [&_comm](DataObjInfo& _info, const char* _keyword, const std::string& _value) {
+            KeyValPair reg_param{};
+            const auto clear_reg_param = irods::at_scope_exit{[&reg_param] { clearKeyVal(&reg_param); }};
+            auto reg_param_proxy = irods::experimental::make_key_value_proxy(reg_param);
+            reg_param_proxy[_keyword] = _value;
+            reg_param_proxy[ADMIN_KW] = "";
+
+            ModDataObjMeta_t mod_inp{};
+            mod_inp.dataObjInfo = &_info;
+            mod_inp.regParam = &reg_param;
+
+            irods::experimental::scoped_privileged_client spc{_comm};
+            return rsModDataObjMeta(&_comm, &mod_inp);
+        };
+
+        if (const auto mod_ec = modify(snapshot, REPL_STATUS_KW, std::to_string(STALE_REPLICA)); mod_ec < 0) {
+            return mod_ec;
+        }
+
+        return modify(target, VERSION_KW, new_version);
+    } // create_version_snapshot
+
     int rsDataObjOpen_impl(rsComm_t *rsComm, dataObjInp_t *dataObjInp)
     {
         rodsServerHost_t* rodsServerHost{};
@@ -1100,7 +1177,17 @@ namespace
             "[{}:{}] - path=[{}], hierarchy=[{}], replica count=[{}]",
             __FUNCTION__, __LINE__, obj.logical_path(), hierarchy, obj.replica_count()));
 
-        auto maybe_replica = obj.find_replica(hierarchy);
+        // When a replica number is given, it identifies the exact replica, including which version of the
+        // data object it belongs to. Otherwise, the replica on the hierarchy from the newest version is used.
+        auto maybe_replica = [&] {
+            if (const auto* repl_num = getValByKey(&dataObjInp->condInput, REPL_NUM_KW); nullptr != repl_num) {
+                if (auto r = obj.find_replica(std::atoi(repl_num)); r && r->hierarchy() == hierarchy) {
+                    return r;
+                }
+            }
+
+            return obj.find_replica(hierarchy);
+        }();
         if (!maybe_replica) {
             irods::log(LOG_ERROR, fmt::format(
                 "[{}:{}] - requested replica does not exist "
@@ -1141,6 +1228,43 @@ namespace
             replica.status()));
 
         const auto open_for_write = getWriteFlag(dataObjInp->openFlags);
+
+        // Client writes to replicas of versions older than the current one are rejected. Replication and
+        // physical movement write to historical replicas as part of their own operation and are exempt.
+        const auto internal_write = REPLICATE_DEST == dataObjInp->oprType || PHYMV_DEST == dataObjInp->oprType;
+        if (open_for_write && !internal_write &&
+            irods::data_object_versioning::is_historical(*replica.get(), info_head)) {
+            const auto msg = fmt::format(
+                "{}: replica belongs to a historical version and cannot be opened for write. "
+                "[path=[{}], hierarchy=[{}], version=[{}]]",
+                __func__,
+                dataObjInp->objPath,
+                hierarchy,
+                replica.version());
+            addRErrorMsg(&rsComm->rError, HISTORICAL_VERSION_READ_ONLY, msg.c_str());
+            log_api::warn(msg);
+            return HISTORICAL_VERSION_READ_ONLY;
+        }
+
+        // With versioning enabled, the first open for write of a good replica creates a new version and
+        // redirects the open to the replica of that version. Opens which find the replica already in the
+        // intermediate state (e.g. parallel transfers sharing a replica access token) are not affected.
+        if (open_for_write && !internal_write && GOOD_REPLICA == replica.replica_status() &&
+            nullptr == getValByKey(&dataObjInp->condInput, VERSION_SNAPSHOT_KW) &&
+            nullptr == getValByKey(&dataObjInp->condInput, VERSION_SNAPSHOT_DONE_KW) &&
+            irods::data_object_versioning::is_enabled(*rsComm))
+        {
+            const auto snapshot_ec = create_version_snapshot(
+                *rsComm, *dataObjInp, *info_head, replica.replica_number(), std::string{replica.hierarchy()}, std::string{replica.version()});
+            if (snapshot_ec < 0) {
+                log_api::error("{}: failed to create version snapshot [ec={}, path={}]", __func__, snapshot_ec, dataObjInp->objPath);
+                return snapshot_ec;
+            }
+
+            // Start over with the catalog state which includes the snapshot.
+            addKeyVal(&dataObjInp->condInput, VERSION_SNAPSHOT_DONE_KW, "");
+            return rsDataObjOpen_impl(rsComm, dataObjInp);
+        }
 
         // If the selected replica is part of a locked data object or is in the intermediate state
         // (and no valid replica access token can be found), the open should be denied.

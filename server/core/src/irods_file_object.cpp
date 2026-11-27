@@ -3,6 +3,7 @@
 #include "irods/objDesc.hpp"
 
 #include "irods/irods_file_object.hpp"
+#include "irods/data_object_versioning.hpp"
 #include "irods/irods_hierarchy_parser.hpp"
 #include "irods/irods_log.hpp"
 #include "irods/irods_resource_backport.hpp"
@@ -282,12 +283,29 @@ namespace irods {
 
     auto file_object::get_replica(std::string_view _hierarchy) -> std::optional<std::reference_wrapper<physical_object>>
     {
-        auto itr = std::find_if(
-            std::begin(replicas_), std::end(replicas_),
-            [&_hierarchy](const auto& _r) { return _hierarchy == _r.resc_hier(); }
-        );
+        auto best = std::end(replicas_);
+        for (auto itr = std::begin(replicas_); itr != std::end(replicas_); ++itr) {
+            if (_hierarchy == itr->resc_hier() &&
+                (best == std::end(replicas_) ||
+                 irods::data_object_versioning::parse_version(itr->version()) >
+                     irods::data_object_versioning::parse_version(best->version())))
+            {
+                best = itr;
+            }
+        }
 
-        return std::cend(replicas_) == itr ? std::nullopt : std::make_optional(std::ref(*itr));
+        return std::end(replicas_) == best ? std::nullopt : std::make_optional(std::ref(*best));
+    } // get_replica
+
+    auto file_object::get_replica(std::string_view _hierarchy, std::string_view _version)
+        -> std::optional<std::reference_wrapper<physical_object>>
+    {
+        const auto version = irods::data_object_versioning::parse_version(_version);
+        auto itr = std::find_if(std::begin(replicas_), std::end(replicas_), [&](const auto& _r) {
+            return _hierarchy == _r.resc_hier() && version == irods::data_object_versioning::parse_version(_r.version());
+        });
+
+        return std::end(replicas_) == itr ? std::nullopt : std::make_optional(std::ref(*itr));
     } // get_replica
 
 // =-=-=-=-=-=-=-

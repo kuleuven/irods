@@ -73,11 +73,20 @@ namespace irods {
 
             /// \param[in] _hierarchy
             ///
-            /// \returns reference to the replica in replicas_ with a resource hierarchy matching _hierarchy
+            /// \returns reference to the replica in replicas_ with a resource hierarchy matching _hierarchy. If more
+            ///          than one version of the data object has a replica on the hierarchy, the newest is returned.
             /// \retval std::nullopt if a replica with resource hierarchy _hierarchy is not found in replicas_
             ///
             /// \since 4.2.9
             auto get_replica(std::string_view _hierarchy) -> std::optional<std::reference_wrapper<physical_object>>;
+
+            /// \param[in] _hierarchy
+            /// \param[in] _version   data_version of the replica
+            ///
+            /// \returns reference to the replica in replicas_ matching both _hierarchy and _version
+            /// \retval std::nullopt if no such replica is found in replicas_
+            auto get_replica(std::string_view _hierarchy, std::string_view _version)
+                -> std::optional<std::reference_wrapper<physical_object>>;
 
             /// \param[in] _replica_number
             ///

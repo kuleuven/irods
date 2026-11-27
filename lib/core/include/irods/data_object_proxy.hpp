@@ -6,6 +6,7 @@
 #include "irods/replica_proxy.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -207,11 +208,51 @@ namespace irods::experimental::data_object
         /// \since 4.3.2
         auto find_replica(std::string_view _hierarchy) -> std::optional<replica::replica_proxy<doi_type>>
         {
-            auto itr = std::find_if(std::begin(replicas()), std::end(replicas()), [&_hierarchy](const auto& _r) {
-                return _r.hierarchy() == _hierarchy;
+            auto itr = find_newest_on_hierarchy(std::begin(replicas()), std::end(replicas()), _hierarchy);
+
+            if (std::end(replicas()) != itr) {
+                return *itr;
+            }
+
+            return std::nullopt;
+        } // find_replica
+
+        /// \brief Finds a replica in the list based on resource hierarchy and data object version.
+        ///
+        /// \param[in] _hierarchy resource hierarchy to find
+        /// \param[in] _version   data_version of the replica to find
+        ///
+        /// \retval replica_proxy<doi_type> if found
+        /// \retval std::nullopt if no replica matches both the hierarchy and the version
+        auto find_replica(std::string_view _hierarchy, std::string_view _version)
+            -> std::optional<replica::replica_proxy<doi_type>>
+        {
+            auto itr = std::find_if(std::begin(replicas()), std::end(replicas()), [&](const auto& _r) {
+                return _r.hierarchy() == _hierarchy && _r.version() == _version;
             });
 
             if (std::end(replicas()) != itr) {
+                return *itr;
+            }
+
+            return std::nullopt;
+        } // find_replica
+
+        /// \brief Finds a replica in the list based on resource hierarchy and data object version.
+        ///
+        /// \param[in] _hierarchy resource hierarchy to find
+        /// \param[in] _version   data_version of the replica to find
+        ///
+        /// \retval const replica_proxy<doi_type> if found
+        /// \retval std::nullopt if no replica matches both the hierarchy and the version
+        auto find_replica(std::string_view _hierarchy, std::string_view _version) const
+            -> std::optional<const replica::replica_proxy<doi_type>>
+        {
+            auto itr = std::find_if(std::cbegin(replicas()), std::cend(replicas()), [&](const auto& _r) {
+                return _r.hierarchy() == _hierarchy && _r.version() == _version;
+            });
+
+            if (std::cend(replicas()) != itr) {
                 return *itr;
             }
 
@@ -228,9 +269,7 @@ namespace irods::experimental::data_object
         /// \since 4.3.2
         auto find_replica(std::string_view _hierarchy) const -> std::optional<const replica::replica_proxy<doi_type>>
         {
-            auto itr = std::find_if(std::cbegin(replicas()), std::cend(replicas()), [&_hierarchy](const auto& _r) {
-                return _r.hierarchy() == _hierarchy;
-            });
+            auto itr = find_newest_on_hierarchy(std::cbegin(replicas()), std::cend(replicas()), _hierarchy);
 
             if (std::cend(replicas()) != itr) {
                 return *itr;
@@ -284,6 +323,28 @@ namespace irods::experimental::data_object
         } // find_replica
 
     private:
+        // Returns the replica on the hierarchy which belongs to the newest data object version, or _end.
+        template <typename Iter>
+        static auto find_newest_on_hierarchy(Iter _begin, Iter _end, std::string_view _hierarchy) -> Iter
+        {
+            const auto numeric_version = [](std::string_view _v) {
+                long long n{};
+                const auto [ptr, ec] = std::from_chars(_v.data(), _v.data() + _v.size(), n);
+                return (std::errc{} == ec && ptr == _v.data() + _v.size() && n > 0) ? n : 0LL;
+            };
+
+            auto best = _end;
+            for (auto itr = _begin; itr != _end; ++itr) {
+                if (itr->hierarchy() == _hierarchy &&
+                    (best == _end || numeric_version(itr->version()) > numeric_version(best->version())))
+                {
+                    best = itr;
+                }
+            }
+
+            return best;
+        }
+
         /// \brief Pointer to underlying doi_type
         /// \since 4.2.9
         doi_pointer_type data_obj_info_;

@@ -403,3 +403,38 @@ TEST_CASE("const_tests", "[replica][const][struct]")
     }
 }
 
+
+TEST_CASE("find_replica is version-aware", "[lib]")
+{
+    dataObjInfo_t r0{};
+    dataObjInfo_t r1{};
+    dataObjInfo_t r2{};
+    r0.replNum = 0;
+    r1.replNum = 1;
+    r2.replNum = 2;
+    r0.next = &r1;
+    r1.next = &r2;
+    for (auto* r : {&r0, &r1, &r2}) {
+        std::snprintf(r->rescHier, sizeof(r->rescHier), "%s", "demoResc");
+    }
+    std::snprintf(r0.version, sizeof(r0.version), "%s", "0");
+    std::snprintf(r1.version, sizeof(r1.version), "%s", "1");
+    std::snprintf(r2.version, sizeof(r2.version), "%s", "0");
+
+    auto obj = data_object::make_data_object_proxy(r0);
+
+    SECTION("lookup by hierarchy returns the newest version")
+    {
+        const auto r = obj.find_replica("demoResc");
+        REQUIRE(r.has_value());
+        CHECK(1 == r->replica_number());
+    }
+
+    SECTION("lookup by hierarchy and version returns that version")
+    {
+        const auto r = obj.find_replica("demoResc", "0");
+        REQUIRE(r.has_value());
+        CHECK(0 == r->replica_number());
+        CHECK_FALSE(obj.find_replica("demoResc", "7").has_value());
+    }
+}
